@@ -92,18 +92,55 @@ export default function UmapHero({ active, setActive }) {
     ro.observe(wrap.current)
     resize()
 
+    // The animation loops through three phases for as long as the page is open:
+    //   gather  cells fly from scattered spots into their clusters
+    //   hold    cells stay clustered but jiggle, like live cells
+    //   scatter cells drift apart to new random spots, then gather again
+    const GATHER = 3.0 // seconds (includes each cell's own small start delay)
+    const HOLD = 7.0
+    const SCATTER = 1.6
+    const settledRef = { current: false }
+    let scattering = false
+    let visible = true
+
     const draw = (now) => {
-      const t = (now - start.current) / 1000
+      raf = requestAnimationFrame(draw)
+      if (!visible) return // off screen or tab hidden: skip the work
+
+      let t = (now - start.current) / 1000
+      // Hold is over: pick fresh random spots for the cells to scatter towards.
+      if (!reduce && t > GATHER + HOLD && !scattering) {
+        scattering = true
+        const r = rng(Math.floor(now))
+        for (const c of cells.current) { c.su = r(); c.sv = r() }
+      }
+      // Scatter is over: start a new cycle, gathering from where they ended up.
+      if (!reduce && t > GATHER + HOLD + SCATTER) {
+        scattering = false
+        start.current = now
+        t = 0
+      }
+
       const act = activeRef.current
       ctx.clearRect(0, 0, W, H)
       let done = true
       for (const c of cells.current) {
-        const p = Math.min(1, Math.max(0, (t - 0.3 - c.delay) / 2.2))
-        if (p < 1) done = false
-        const e = ease(p)
-        const drift = reduce ? 0 : 0.0025 * Math.sin(t * 0.8 + c.phase)
-        const u = c.su + (c.tu - c.su) * e + drift
-        const v = c.sv + (c.tv - c.sv) * e + drift * 0.7
+        // e = how far a cell is between its scattered spot (0) and its cluster (1)
+        let e
+        if (scattering) {
+          e = 1 - ease(Math.min(1, (t - GATHER - HOLD) / SCATTER))
+          done = false
+        } else {
+          const p = Math.min(1, Math.max(0, (t - 0.3 - c.delay) / 2.2))
+          if (p < 1) done = false
+          e = ease(p)
+        }
+        // Jiggle: each cell circles its spot on its own small orbit and speed.
+        const speed = 0.6 + (c.phase % 1)
+        const jx = reduce ? 0 : 0.006 * Math.cos(t * speed + c.phase)
+        const jy = reduce ? 0 : 0.006 * Math.sin(t * speed * 1.3 + c.phase)
+        const u = c.su + (c.tu - c.su) * e + jx * e
+        const v = c.sv + (c.tv - c.sv) * e + jy * e
         const x = region.x + u * region.w
         const y = region.y + v * region.h
         const k = CLUSTERS[c.ci]
@@ -119,10 +156,22 @@ export default function UmapHero({ active, setActive }) {
         settledRef.current = done
         setSettled(done)
       }
-      raf = requestAnimationFrame(draw)
     }
-    const settledRef = { current: false }
     raf = requestAnimationFrame(draw)
+
+    // Pause drawing when the hero is scrolled away or the browser tab is hidden.
+    // The clock is shifted forward on resume, so the cycle continues where it was.
+    let pausedAt = null
+    const setVisible = (v) => {
+      if (v === visible) return
+      visible = v
+      if (!v) pausedAt = performance.now()
+      else if (pausedAt !== null) { start.current += performance.now() - pausedAt; pausedAt = null }
+    }
+    const io = new IntersectionObserver(([en]) => setVisible(en.isIntersecting && !document.hidden))
+    io.observe(wrap.current)
+    const onVis = () => setVisible(!document.hidden && wrap.current.getBoundingClientRect().bottom > 0)
+    document.addEventListener('visibilitychange', onVis)
 
     // Hover: find the nearest cluster centre to the pointer.
     const onMove = (ev) => {
@@ -143,6 +192,8 @@ export default function UmapHero({ active, setActive }) {
     return () => {
       cancelAnimationFrame(raf)
       ro.disconnect()
+      io.disconnect()
+      document.removeEventListener('visibilitychange', onVis)
       cv.removeEventListener('pointermove', onMove)
       cv.removeEventListener('pointerleave', onLeave)
     }
