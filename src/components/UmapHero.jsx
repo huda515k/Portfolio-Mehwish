@@ -33,7 +33,8 @@ function buildCells() {
   const r = rng(7)
   const cells = []
   CLUSTERS.forEach((k, ci) => {
-    const count = Math.max(10, Math.round(k.n * 0.55))
+    // 40% of each population's real cell count: full-looking clusters, fewer dots to draw
+    const count = Math.max(10, Math.round(k.n * 0.4))
     for (let i = 0; i < count; i++) {
       const a = gauss(r) * k.sx
       const b = gauss(r) * k.sy
@@ -79,7 +80,9 @@ export default function UmapHero({ active, setActive }) {
       const rect = wrap.current.getBoundingClientRect()
       W = rect.width
       H = rect.height
-      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      // Capped at 1.5x: on Retina screens 2x means 4x the pixels to fill every frame,
+      // and small dots look the same at 1.5x.
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
       cv.width = W * dpr
       cv.height = H * dpr
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -96,9 +99,9 @@ export default function UmapHero({ active, setActive }) {
     //   gather  cells fly from scattered spots into their clusters
     //   hold    cells stay clustered but jiggle, like live cells
     //   scatter cells drift apart to new random spots, then gather again
-    const GATHER = 3.0 // seconds (includes each cell's own small start delay)
-    const HOLD = 7.0
-    const SCATTER = 1.6
+    const GATHER = 1.7 // seconds (includes each cell's own small start delay)
+    const HOLD = 4.0
+    const SCATTER = 0.9
     const settledRef = { current: false }
     let scattering = false
     let visible = true
@@ -123,6 +126,9 @@ export default function UmapHero({ active, setActive }) {
 
       const act = activeRef.current
       ctx.clearRect(0, 0, W, H)
+      // Settled cells are collected into one path per cluster, so the canvas does one
+      // fill per colour (9) instead of one per cell (~1,400). That is most of the speed-up.
+      const batch = CLUSTERS.map(() => new Path2D())
       let done = true
       for (const c of cells.current) {
         // e = how far a cell is between its scattered spot (0) and its cluster (1)
@@ -131,26 +137,34 @@ export default function UmapHero({ active, setActive }) {
           e = 1 - ease(Math.min(1, (t - GATHER - HOLD) / SCATTER))
           done = false
         } else {
-          const p = Math.min(1, Math.max(0, (t - 0.3 - c.delay) / 2.2))
+          const p = Math.min(1, Math.max(0, (t - 0.1 - c.delay * 0.5) / 1.3))
           if (p < 1) done = false
           e = ease(p)
         }
         // Jiggle: each cell circles its spot on its own small orbit and speed.
-        const speed = 0.6 + (c.phase % 1)
-        const jx = reduce ? 0 : 0.006 * Math.cos(t * speed + c.phase)
-        const jy = reduce ? 0 : 0.006 * Math.sin(t * speed * 1.3 + c.phase)
-        const u = c.su + (c.tu - c.su) * e + jx * e
-        const v = c.sv + (c.tv - c.sv) * e + jy * e
-        const x = region.x + u * region.w
-        const y = region.y + v * region.h
+        const speed = 1.6 + (c.phase % 1.4)
+        const jx = reduce ? 0 : 0.008 * Math.cos(t * speed + c.phase)
+        const jy = reduce ? 0 : 0.008 * Math.sin(t * speed * 1.3 + c.phase)
+        const x = region.x + (c.su + (c.tu - c.su) * e + jx * e) * region.w
+        const y = region.y + (c.sv + (c.tv - c.sv) * e + jy * e) * region.h
         const k = CLUSTERS[c.ci]
-        const dim = act && act !== k.id
-        ctx.globalAlpha = dim ? 0.12 : 0.35 + 0.6 * e
-        ctx.fillStyle = e < 0.98 ? mix('#8C86C9', k.c, e) : k.c
-        ctx.beginPath()
-        ctx.arc(x, y, act === k.id ? c.size + 0.8 : c.size, 0, Math.PI * 2)
-        ctx.fill()
+        const r = act === k.id ? c.size + 0.8 : c.size
+        if (e >= 0.98) {
+          batch[c.ci].moveTo(x + r, y)
+          batch[c.ci].arc(x, y, r, 0, Math.PI * 2)
+        } else {
+          ctx.globalAlpha = act && act !== k.id ? 0.12 : 0.35 + 0.6 * e
+          ctx.fillStyle = mix(k.rgb, e)
+          ctx.beginPath()
+          ctx.arc(x, y, r, 0, Math.PI * 2)
+          ctx.fill()
+        }
       }
+      CLUSTERS.forEach((k, i) => {
+        ctx.globalAlpha = act && act !== k.id ? 0.12 : 0.95
+        ctx.fillStyle = k.c
+        ctx.fill(batch[i])
+      })
       ctx.globalAlpha = 1
       if (done !== settledRef.current) {
         settledRef.current = done
@@ -215,9 +229,11 @@ export default function UmapHero({ active, setActive }) {
   )
 }
 
-function mix(a, b, t) {
-  const pa = parseInt(a.slice(1), 16)
-  const pb = parseInt(b.slice(1), 16)
-  const ch = (s) => Math.round(((pa >> s) & 255) * (1 - t) + ((pb >> s) & 255) * t)
-  return `rgb(${ch(16)},${ch(8)},${ch(0)})`
+// Hex colours are parsed once into [r, g, b] so the per-frame blend is just maths.
+const hex = (h) => { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255] }
+const START = hex('#8C86C9') // the neutral lilac every cell starts as
+CLUSTERS.forEach((k) => { k.rgb = hex(k.c) })
+function mix(rgb, t) {
+  const ch = (i) => Math.round(START[i] * (1 - t) + rgb[i] * t)
+  return `rgb(${ch(0)},${ch(1)},${ch(2)})`
 }
