@@ -1,0 +1,172 @@
+import { useEffect, useRef, useState } from 'react'
+
+// Cell populations from the classic PBMC3K Seurat tutorial, with their
+// approximate cell counts. Positions (u, v) are a hand-drawn layout in the
+// style of a UMAP embedding: they are decorative, not real coordinates.
+export const CLUSTERS = [
+  { id: 'naive', name: 'Naive CD4 T', n: 697, u: 0.30, v: 0.30, sx: 0.07, sy: 0.06, rot: 0.5, c: '#F7B6CB' },
+  { id: 'mem', name: 'Memory CD4 T', n: 483, u: 0.42, v: 0.20, sx: 0.06, sy: 0.05, rot: -0.3, c: '#E5739A' },
+  { id: 'cd8', name: 'CD8 T', n: 271, u: 0.50, v: 0.37, sx: 0.05, sy: 0.04, rot: 0.9, c: '#D2507F' },
+  { id: 'nk', name: 'NK', n: 155, u: 0.60, v: 0.46, sx: 0.035, sy: 0.03, rot: 0.2, c: '#FFD3A3' },
+  { id: 'b', name: 'B cells', n: 344, u: 0.20, v: 0.74, sx: 0.05, sy: 0.05, rot: 0, c: '#9FD3F0' },
+  { id: 'mono14', name: 'CD14+ Monocytes', n: 480, u: 0.76, v: 0.70, sx: 0.06, sy: 0.07, rot: -0.6, c: '#B9AEF5' },
+  { id: 'mono16', name: 'FCGR3A+ Monocytes', n: 162, u: 0.88, v: 0.55, sx: 0.035, sy: 0.04, rot: 0.4, c: '#8E7FE8' },
+  { id: 'dc', name: 'Dendritic cells', n: 32, u: 0.88, v: 0.86, sx: 0.018, sy: 0.018, rot: 0, c: '#7DE0C9' },
+  { id: 'platelet', name: 'Platelets', n: 14, u: 0.08, v: 0.18, sx: 0.012, sy: 0.012, rot: 0, c: '#FFFFFF' },
+]
+
+// Small seeded random generator so the layout is the same on every visit.
+function rng(seed) {
+  let s = seed >>> 0
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0
+    return s / 4294967296
+  }
+}
+function gauss(r) {
+  const u = Math.max(r(), 1e-9)
+  const v = r()
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v)
+}
+
+function buildCells() {
+  const r = rng(7)
+  const cells = []
+  CLUSTERS.forEach((k, ci) => {
+    const count = Math.max(10, Math.round(k.n * 0.55))
+    for (let i = 0; i < count; i++) {
+      const a = gauss(r) * k.sx
+      const b = gauss(r) * k.sy
+      const cos = Math.cos(k.rot)
+      const sin = Math.sin(k.rot)
+      cells.push({
+        ci,
+        tu: k.u + a * cos - b * sin,
+        tv: k.v + a * sin + b * cos,
+        su: r(),
+        sv: r(),
+        delay: r() * 0.45,
+        phase: r() * Math.PI * 2,
+        size: 1.1 + r() * 1.3,
+      })
+    }
+  })
+  return cells
+}
+
+const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
+
+export default function UmapHero({ active, setActive }) {
+  const wrap = useRef(null)
+  const canvas = useRef(null)
+  const cells = useRef(buildCells())
+  const start = useRef(performance.now())
+  const activeRef = useRef(active)
+  const [settled, setSettled] = useState(false)
+  activeRef.current = active
+
+  useEffect(() => {
+    const cv = canvas.current
+    const ctx = cv.getContext('2d')
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    if (reduce) start.current = -1e6
+    let raf
+    let W = 0
+    let H = 0
+    let region = { x: 0, y: 0, w: 1, h: 1 }
+
+    const resize = () => {
+      const rect = wrap.current.getBoundingClientRect()
+      W = rect.width
+      H = rect.height
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      cv.width = W * dpr
+      cv.height = H * dpr
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      // On wide screens the clusters live on the right, leaving room for the name.
+      region = W > 900
+        ? { x: W * 0.44, y: H * 0.1, w: W * 0.52, h: H * 0.8 }
+        : { x: W * 0.05, y: H * 0.06, w: W * 0.9, h: H * 0.88 }
+    }
+    const ro = new ResizeObserver(resize)
+    ro.observe(wrap.current)
+    resize()
+
+    const draw = (now) => {
+      const t = (now - start.current) / 1000
+      const act = activeRef.current
+      ctx.clearRect(0, 0, W, H)
+      let done = true
+      for (const c of cells.current) {
+        const p = Math.min(1, Math.max(0, (t - 0.3 - c.delay) / 2.2))
+        if (p < 1) done = false
+        const e = ease(p)
+        const drift = reduce ? 0 : 0.0025 * Math.sin(t * 0.8 + c.phase)
+        const u = c.su + (c.tu - c.su) * e + drift
+        const v = c.sv + (c.tv - c.sv) * e + drift * 0.7
+        const x = region.x + u * region.w
+        const y = region.y + v * region.h
+        const k = CLUSTERS[c.ci]
+        const dim = act && act !== k.id
+        ctx.globalAlpha = dim ? 0.12 : 0.35 + 0.6 * e
+        ctx.fillStyle = e < 0.98 ? mix('#8C86C9', k.c, e) : k.c
+        ctx.beginPath()
+        ctx.arc(x, y, act === k.id ? c.size + 0.8 : c.size, 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.globalAlpha = 1
+      if (done !== settledRef.current) {
+        settledRef.current = done
+        setSettled(done)
+      }
+      raf = requestAnimationFrame(draw)
+    }
+    const settledRef = { current: false }
+    raf = requestAnimationFrame(draw)
+
+    // Hover: find the nearest cluster centre to the pointer.
+    const onMove = (ev) => {
+      const rect = cv.getBoundingClientRect()
+      const u = (ev.clientX - rect.left - region.x) / region.w
+      const v = (ev.clientY - rect.top - region.y) / region.h
+      let best = null
+      let bd = 0.012
+      for (const k of CLUSTERS) {
+        const d = (k.u - u) ** 2 + (k.v - v) ** 2
+        if (d < bd) { bd = d; best = k.id }
+      }
+      setActive(best)
+    }
+    const onLeave = () => setActive(null)
+    cv.addEventListener('pointermove', onMove)
+    cv.addEventListener('pointerleave', onLeave)
+    return () => {
+      cancelAnimationFrame(raf)
+      ro.disconnect()
+      cv.removeEventListener('pointermove', onMove)
+      cv.removeEventListener('pointerleave', onLeave)
+    }
+  }, [setActive])
+
+  const recluster = () => {
+    const r = rng(Math.floor(Math.random() * 1e9))
+    for (const c of cells.current) { c.su = r(); c.sv = r() }
+    start.current = performance.now()
+  }
+
+  return (
+    <div className="umap" ref={wrap}>
+      <canvas ref={canvas} aria-label="Animated single-cell UMAP: cells settle into nine immune cell populations" role="img" />
+      <button className="recluster" onClick={recluster} disabled={!settled}>
+        Re-run clustering
+      </button>
+    </div>
+  )
+}
+
+function mix(a, b, t) {
+  const pa = parseInt(a.slice(1), 16)
+  const pb = parseInt(b.slice(1), 16)
+  const ch = (s) => Math.round(((pa >> s) & 255) * (1 - t) + ((pb >> s) & 255) * t)
+  return `rgb(${ch(16)},${ch(8)},${ch(0)})`
+}
